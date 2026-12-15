@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>Журнал студентов</title>
+</head>
+<body>
+    <h1>Журнал студентов</h1>
+
+    <table border="1">
+        <thead>
+            <tr>
+                <th>ФИО</th>
+                <th>Балл</th>
+            </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+    </table>
+
+    <p id="message">Загрузка...</p>
+
+    <script>
+        fetch("/api/students")
+            .then(response => {
+                if (!response.ok) {
+                    throw new Error("Ошибка сервера");
+                }
+                return response.json();
+            })
+            .then(data => {
+                const tbody = document.getElementById("rows");
+
+                data.forEach(student => {
+                    const tr = document.createElement("tr");
+
+                    const nameTd = document.createElement("td");
+                    nameTd.textContent = student.full_name;
+
+                    const scoreTd = document.createElement("td");
+                    scoreTd.textContent = student.score;
+
+                    tr.append(nameTd, scoreTd);
+                    tbody.appendChild(tr);
+                });
+
+                document.getElementById("message").textContent = "Данные загружены!";
+            })
+            .catch(error => {
+                document.getElementById("message").textContent = "Не удалось загрузить студентов";
+                console.error(error);
+            });
+    </script>
+</body>
+</html>
