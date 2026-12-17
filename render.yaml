@@ -4,7 +4,7 @@ services:
     name: ws-chat
     runtime: node
     plan: starter
-    buildCommand: buildCommand: npm_config_build_from_source=true npm install
+    buildCommand: buildCommand: npm_config_build_from_source=true npm installgit add .
     startCommand: npm start
     healthCheckPath: /healthz
 
