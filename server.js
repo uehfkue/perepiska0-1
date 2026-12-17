@@ -3,40 +3,58 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { promisify } = require('util');
-const sqlite3 = require('sqlite3').verbose();
+const { Pool } = require('pg');
 const { WebSocketServer } = require('ws');
 
 const PORT = Number(process.env.PORT) || 8081;
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
 fs.mkdirSync(DATA_DIR, { recursive: true });
-const DB_PATH = path.join(DATA_DIR, 'social.sqlite');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
-const db = new sqlite3.Database(DB_PATH);
+const pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: process.env.DATABASE_SSL === 'false' ? false : (process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false })
+});
 const scrypt = promisify(crypto.scrypt);
 const MAX_ATTACHMENT_SIZE = 20 * 1024 * 1024;
 const EDIT_WINDOW_MS = 15 * 60 * 1000;
 const ASSISTANT_USERNAME = '__site_assistant__';
 let assistantUserId = null;
 
-function run(sql, params = []) {
-    return new Promise((resolve, reject) => {
-        db.run(sql, params, function (error) {
-            if (error) reject(error);
-            else resolve({ lastID: this.lastID, changes: this.changes });
-        });
-    });
+const idTables = new Set(['users', 'posts', 'comments', 'messages', 'chat_groups', 'communities', 'notifications']);
+
+function postgresSql(sql) {
+    let index = 0;
+    let ignoreInsert = /INSERT\s+OR\s+IGNORE\s+INTO/i.test(sql);
+    let converted = sql
+        .replace(/INSERT\s+OR\s+IGNORE\s+INTO/i, 'INSERT INTO')
+        .replace(/\b([\w.]+)\s+COLLATE\s+NOCASE\b/gi, 'lower($1)')
+        .replace(/\?/g, () => `$${++index}`);
+    const tableMatch = converted.match(/^\s*(?:WITH\b[\s\S]*?\)\s*)?INSERT\s+INTO\s+([a-zA-Z_][\w]*)/i);
+    if (tableMatch && idTables.has(tableMatch[1].toLowerCase()) && !/\bRETURNING\b/i.test(converted)) {
+        converted = `${converted} RETURNING id`;
+    }
+    if (ignoreInsert && !/\bON\s+CONFLICT\b/i.test(converted)) {
+        converted = converted.replace(/\s+RETURNING\s+id\s*$/i, '');
+        converted = tableMatch && idTables.has(tableMatch[1].toLowerCase())
+            ? `${converted} ON CONFLICT DO NOTHING RETURNING id`
+            : `${converted} ON CONFLICT DO NOTHING`;
+    }
+    return converted;
 }
 
-function get(sql, params = []) {
-    return new Promise((resolve, reject) => {
-        db.get(sql, params, (error, row) => error ? reject(error) : resolve(row));
-    });
+async function run(sql, params = []) {
+    const result = await pool.query(postgresSql(sql), params);
+    return { lastID: result.rows[0]?.id, changes: result.rowCount };
 }
 
-function all(sql, params = []) {
-    return new Promise((resolve, reject) => {
-        db.all(sql, params, (error, rows) => error ? reject(error) : resolve(rows));
-    });
+async function get(sql, params = []) {
+    const result = await pool.query(postgresSql(sql), params);
+    return result.rows[0];
+}
+
+async function all(sql, params = []) {
+    const result = await pool.query(postgresSql(sql), params);
+    return result.rows;
 }
 
 async function createSession(token, userId, ownerToken = null) {
@@ -394,7 +412,7 @@ async function handleApi(req, res, url) {
         const username = typeof body.username === 'string' ? body.username.trim() : '';
         const password = typeof body.password === 'string' ? body.password : '';
         const user = await get(
-            'SELECT id, username, password_hash, salt, avatar, role, is_banned, is_assistant FROM users WHERE username = ?',
+            'SELECT id, username, password_hash, salt, avatar, role, is_banned, is_assistant FROM users WHERE lower(username) = lower(?)',
             [username]
         );
         if (user && user.is_assistant) return sendJson(res, 401, { error: 'Неверный никнейм или пароль' });
@@ -1592,7 +1610,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 404, { error: 'Страница не найдена' });
 }
 
-async function initializeDatabase() {
+async function initializeLegacyDatabase() {
     await run('PRAGMA foreign_keys = ON');
     await run('PRAGMA journal_mode = WAL');
     await run('PRAGMA synchronous = NORMAL');
@@ -1620,7 +1638,7 @@ async function initializeDatabase() {
     let assistant = await get('SELECT id FROM users WHERE is_assistant = 1 LIMIT 1');
     if (!assistant) {
         let assistantUsername = ASSISTANT_USERNAME;
-        if (await get('SELECT id FROM users WHERE username = ?', [assistantUsername])) {
+        if (await get('SELECT id FROM users WHERE lower(username) = lower(?)', [assistantUsername])) {
             assistantUsername = `${ASSISTANT_USERNAME}-${crypto.randomBytes(4).toString('hex')}`;
         }
         const assistantSalt = crypto.randomBytes(16).toString('hex');
@@ -1783,6 +1801,159 @@ async function initializeDatabase() {
     };
     for (const [column, definition] of Object.entries(additions)) {
         if (!existingColumns.has(column)) await run(`ALTER TABLE messages ADD COLUMN ${column} ${definition}`);
+    }
+}
+
+async function initializeDatabase() {
+    await run(`CREATE TABLE IF NOT EXISTS users (
+        id BIGSERIAL PRIMARY KEY,
+        username TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        avatar TEXT,
+        role TEXT NOT NULL DEFAULT 'user',
+        is_banned INTEGER NOT NULL DEFAULT 0,
+        is_assistant INTEGER NOT NULL DEFAULT 0
+    )`);
+    await run('CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower ON users (lower(username))');
+    await run(`CREATE TABLE IF NOT EXISTS sessions (
+        token TEXT PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        owner_token TEXT REFERENCES sessions(token) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+    await run('CREATE INDEX IF NOT EXISTS sessions_user_id ON sessions(user_id)');
+    await run('CREATE INDEX IF NOT EXISTS sessions_owner_token ON sessions(owner_token)');
+    await run(`CREATE TABLE IF NOT EXISTS chat_groups (
+        id BIGSERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        created_by BIGINT NOT NULL REFERENCES users(id),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+    await run(`CREATE TABLE IF NOT EXISTS communities (
+        id BIGSERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        created_by BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+    await run(`CREATE TABLE IF NOT EXISTS posts (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(id),
+        community_id BIGINT REFERENCES communities(id) ON DELETE CASCADE,
+        text TEXT NOT NULL DEFAULT '',
+        image TEXT,
+        audio_path TEXT,
+        audio_name TEXT,
+        audio_type TEXT,
+        audio_size BIGINT,
+        media_path TEXT,
+        media_name TEXT,
+        media_type TEXT,
+        media_size BIGINT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+    await run(`CREATE TABLE IF NOT EXISTS messages (
+        id BIGSERIAL PRIMARY KEY,
+        sender_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        recipient_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        text TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        group_id BIGINT REFERENCES chat_groups(id),
+        edited_at TIMESTAMPTZ,
+        deleted_at TIMESTAMPTZ,
+        attachment_path TEXT,
+        attachment_name TEXT,
+        attachment_type TEXT,
+        attachment_size BIGINT,
+        shared_post_id BIGINT REFERENCES posts(id) ON DELETE SET NULL
+    )`);
+    await run(`CREATE TABLE IF NOT EXISTS likes (
+        post_id BIGINT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        PRIMARY KEY (post_id, user_id)
+    )`);
+    await run(`CREATE TABLE IF NOT EXISTS comments (
+        id BIGSERIAL PRIMARY KEY,
+        post_id BIGINT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+        user_id BIGINT NOT NULL REFERENCES users(id),
+        text TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+    await run(`CREATE TABLE IF NOT EXISTS group_members (
+        group_id BIGINT NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL DEFAULT 'member',
+        PRIMARY KEY (group_id, user_id)
+    )`);
+    await run(`CREATE TABLE IF NOT EXISTS conversation_reads (
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        conversation_key TEXT NOT NULL,
+        last_read_message_id BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, conversation_key)
+    )`);
+    await run(`CREATE TABLE IF NOT EXISTS community_members (
+        community_id BIGINT NOT NULL REFERENCES communities(id) ON DELETE CASCADE,
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        joined_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (community_id, user_id)
+    )`);
+    await run(`CREATE TABLE IF NOT EXISTS notifications (
+        id BIGSERIAL PRIMARY KEY,
+        recipient_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        actor_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        type TEXT NOT NULL CHECK(type IN ('like', 'comment', 'community_join')),
+        post_id BIGINT REFERENCES posts(id) ON DELETE CASCADE,
+        community_id BIGINT REFERENCES communities(id) ON DELETE CASCADE,
+        message TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        read_at TIMESTAMPTZ
+    )`);
+    await run('CREATE INDEX IF NOT EXISTS notifications_recipient_unread ON notifications(recipient_id, read_at, id DESC)');
+    await run(`CREATE TABLE IF NOT EXISTS user_blocks (
+        blocker_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        blocked_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (blocker_id, blocked_id)
+    )`);
+    await run(`CREATE TABLE IF NOT EXISTS message_hidden (
+        message_id BIGINT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        PRIMARY KEY (message_id, user_id)
+    )`);
+    await run(`CREATE TABLE IF NOT EXISTS message_pins (
+        conversation_key TEXT PRIMARY KEY,
+        message_id BIGINT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        pinned_by BIGINT NOT NULL REFERENCES users(id),
+        pinned_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+
+    let assistant = await get('SELECT id FROM users WHERE is_assistant = 1 LIMIT 1');
+    if (!assistant) {
+        const assistantUsername = `${ASSISTANT_USERNAME}-${crypto.randomBytes(4).toString('hex')}`;
+        const assistantSalt = crypto.randomBytes(16).toString('hex');
+        const assistantPassword = crypto.randomBytes(32).toString('hex');
+        const assistantHash = (await scrypt(assistantPassword, assistantSalt, 64)).toString('hex');
+        const result = await run(
+            'INSERT INTO users (username, password_hash, salt, avatar, role, is_banned, is_assistant) VALUES (?, ?, ?, NULL, ?, 0, 1)',
+            [assistantUsername, assistantHash, assistantSalt, 'user']
+        );
+        assistantUserId = result.lastID;
+    } else {
+        assistantUserId = assistant.id;
+    }
+    const adminUsername = (process.env.ADMIN_USERNAME || 'admin').trim().slice(0, 24);
+    const adminPassword = process.env.ADMIN_PASSWORD || 'admin123';
+    let existingAdmin = await get('SELECT id FROM users WHERE lower(username) = lower(?)', [adminUsername]);
+    if (!existingAdmin) {
+        const adminSalt = crypto.randomBytes(16).toString('hex');
+        const adminHash = (await scrypt(adminPassword, adminSalt, 64)).toString('hex');
+        await run(
+            'INSERT INTO users (username, password_hash, salt, avatar, role, is_banned) VALUES (?, ?, ?, NULL, ?, 0)',
+            [adminUsername, adminHash, adminSalt, 'admin']
+        );
+    } else {
+        await run("UPDATE users SET role = 'admin' WHERE id = ?", [existingAdmin.id]);
     }
 }
 
