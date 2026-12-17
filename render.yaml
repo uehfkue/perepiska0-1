@@ -1,15 +1,18 @@
+
 services:
   - type: web
     name: ws-chat
     runtime: node
     plan: starter
-    buildCommand: npm ci
+    buildCommand: npm_config_build_from_source=true npm ci
     startCommand: npm start
     healthCheckPath: /healthz
+
     disk:
       name: ws-chat-data
       mountPath: /var/data
       sizeGB: 1
+
     envVars:
       - key: NODE_ENV
         value: production
