@@ -5,6 +5,7 @@ services:
     plan: starter
     buildCommand: npm ci
     startCommand: npm start
+    healthCheckPath: /healthz
     disk:
       name: ws-chat-data
       mountPath: /var/data
@@ -12,6 +13,8 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: 22.17.0
       - key: DATA_DIR
         value: /var/data
       - key: ADMIN_USERNAME

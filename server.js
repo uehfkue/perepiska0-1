@@ -11,16 +11,6 @@ const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __d
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const DB_PATH = path.join(DATA_DIR, 'social.sqlite');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
-if (DATA_DIR !== __dirname && !fs.existsSync(DB_PATH)) {
-    const existingDatabasePath = path.join(__dirname, 'social.sqlite');
-    if (fs.existsSync(existingDatabasePath)) {
-        fs.copyFileSync(existingDatabasePath, DB_PATH);
-        const existingUploadsPath = path.join(__dirname, 'uploads');
-        if (fs.existsSync(existingUploadsPath) && !fs.existsSync(UPLOADS_DIR)) {
-            fs.cpSync(existingUploadsPath, UPLOADS_DIR, { recursive: true });
-        }
-    }
-}
 const db = new sqlite3.Database(DB_PATH);
 const scrypt = promisify(crypto.scrypt);
 const MAX_ATTACHMENT_SIZE = 20 * 1024 * 1024;
@@ -1604,6 +1594,9 @@ async function handleApi(req, res, url) {
 
 async function initializeDatabase() {
     await run('PRAGMA foreign_keys = ON');
+    await run('PRAGMA journal_mode = WAL');
+    await run('PRAGMA synchronous = NORMAL');
+    await run('PRAGMA busy_timeout = 10000');
     await run(`CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         username TEXT NOT NULL COLLATE NOCASE UNIQUE,
@@ -1796,6 +1789,12 @@ async function initializeDatabase() {
 const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     try {
+        if (req.method === 'GET' && url.pathname === '/healthz') {
+            await get('SELECT 1');
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true }));
+            return;
+        }
         if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
         const relativePath = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname.slice(1));
         const filePath = path.resolve(__dirname, relativePath);
@@ -1924,7 +1923,7 @@ wss.on('connection', (ws, req) => {
 });
 
 initializeDatabase().then(() => {
-    server.listen(PORT, () => console.log(`Приложение запущено на порту ${PORT}`));
+    server.listen(PORT, '0.0.0.0', () => console.log(`Приложение запущено на порту ${PORT}`));
 }).catch((error) => {
     console.error('Не удалось подготовить базу данных:', error);
     process.exitCode = 1;

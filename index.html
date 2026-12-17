@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="theme-color" content="#f6f3ef">
     <title>Переписька</title>
     <style>
@@ -694,6 +694,27 @@
             .community-list { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
             .community-detail { padding: 16px; }
             .community-detail-head { flex-direction: column; }
+            .field input,
+            .field textarea,
+            .chat-input,
+            .comment-input,
+            .contact-search,
+            .chat-dialog input,
+            .chat-dialog textarea,
+            .settings-content input,
+            .settings-content textarea,
+            .community-post-form textarea,
+            .composer-card textarea {
+                font-size: 16px;
+            }
+            .bottom-nav {
+                bottom: calc(8px + env(safe-area-inset-bottom));
+                width: calc(100% - 16px);
+                padding: 5px;
+                border-radius: 16px;
+            }
+            .nav-button { min-height: 50px; }
+            .app-shell { padding-bottom: calc(94px + env(safe-area-inset-bottom)); }
         }
 
         @media (max-width: 680px) {
